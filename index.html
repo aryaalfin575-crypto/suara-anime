@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pengubah Suara Anime</title>
+<style>
+:root{--bg:#eef0ff;--card:#fff;--ink:#22194d;--line:#22194d;--hi:#ffd23f;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#171233;--card:#241d4a;--ink:#f1eeff;--line:#8f83d6;--hi:#6c4bd6;color-scheme:dark}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:440px;margin:auto;padding:20px}
+h1{margin:0 0 4px;font-size:1.7rem}
+button{font:inherit;font-weight:700;color:inherit;background:var(--card);border:2px solid var(--line);border-radius:14px;padding:14px;cursor:pointer}
+button[aria-pressed=true]{background:var(--hi)}
+button:disabled{opacity:.4}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:16px 0}
+label{display:block;margin:12px 0}
+input{width:100%;accent-color:#8a63ff}
+#go,#rec{width:100%;margin-top:10px}
+audio{width:100%;margin-top:12px}
+canvas{width:100%;height:70px}
+</style>
+</head>
+<body>
+<main>
+<h1>Pengubah suara anime</h1>
+<p>Pakai headset kabel supaya suara tidak berdenging.</p>
+<div class="grid" id="presets"></div>
+<label>Tinggi nada: <b id="pv"></b><input id="pitch" type="range" min="-12" max="12" step="1"></label>
+<label>Kecerahan suara<input id="bright" type="range" min="-12" max="12" step="1"></label>
+<canvas id="wave" width="400" height="70"></canvas>
+<button id="go">Nyalakan mikrofon</button>
+<button id="rec" disabled>Mulai rekam</button>
+<audio id="play" controls hidden></audio>
+<p id="msg" role="status"></p>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+// nama, semitone, treble dB, bass dB
+const P=[["Cewek anime",7,6,-8],["Cewek imut",10,8,-10],["Cowok anime",-2,4,2],["Cowok cool",-5,-1,6],["Chibi",12,5,-10],["Suara asli",0,0,0]];
+let cur=0,ctx,shift,hi,lo,stream,recorder;
+
+const worklet=`
+class Shift extends AudioWorkletProcessor{
+ static get parameterDescriptors(){return[{name:'ratio',defaultValue:1}]}
+ constructor(){super();this.b=new Float32Array(16384);this.w=0;this.p=0}
+ read(d){let i=(this.w-d+16384)%16384,a=i|0,f=i-a;return this.b[a]*(1-f)+this.b[(a+1)&16383]*f}
+ process(I,O,P){
+  const x=I[0][0],out=O[0],r=P.ratio[0],N=sampleRate*0.04;
+  if(!x)return true;
+  for(let n=0;n<x.length;n++){
+   this.b[this.w]=x[n];
+   this.p=(this.p+(1-r)/N+1)%1;
+   const q=(this.p+0.5)%1;
+   const y=r===1?x[n]:this.read(this.p*N+2)*Math.sin(Math.PI*this.p)**2+this.read(q*N+2)*Math.sin(Math.PI*q)**2;
+   for(const c of out)c[n]=y;
+   this.w=(this.w+1)&16383;
+  }
+  return true;
+ }
+}
+registerProcessor('shift',Shift);`;
+
+function apply(){
+ const s=+$("pitch").value;
+ $("pv").textContent=(s>0?"+":"")+s;
+ if(!ctx||!shift)return;
+ shift.parameters.get("ratio").value=2**(s/12);
+ hi.gain.value=+$("bright").value;
+ lo.gain.value=P[cur][3];
+}
+function pick(i){
+ cur=i;$("pitch").value=P[i][1];$("bright").value=P[i][2];
+ [...$("presets").children].forEach((b,j)=>b.setAttribute("aria-pressed",i===j));
+ apply();
+}
+P.forEach((p,i)=>{const b=document.createElement("button");b.textContent=p[0];b.onclick=()=>pick(i);$("presets").append(b)});
+$("pitch").oninput=$("bright").oninput=apply;
+pick(0);
+
+function stop(){
+ if(recorder&&recorder.state==="recording"){recorder.stop();$("rec").textContent="Mulai rekam"}
+ stream&&stream.getTracks().forEach(t=>t.stop());
+ ctx&&ctx.close();ctx=shift=null;
+ $("go").textContent="Nyalakan mikrofon";$("rec").disabled=true;
+}
+$("go").onclick=async()=>{
+ if(ctx)return stop();
+ $("go").disabled=true;$("msg").textContent="";
+ try{
+  stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:true,autoGainControl:false}});
+  ctx=new AudioContext({latencyHint:"interactive"});
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet],{type:"text/javascript"})));
+  shift=new AudioWorkletNode(ctx,"shift");
+  hi=new BiquadFilterNode(ctx,{type:"highshelf",frequency:3000});
+  lo=new BiquadFilterNode(ctx,{type:"lowshelf",frequency:250});
+  const comp=ctx.createDynamicsCompressor(),an=ctx.createAnalyser(),dest=ctx.createMediaStreamDestination();
+  ctx.createMediaStreamSource(stream).connect(shift).connect(lo).connect(hi).connect(comp).connect(an);
+  an.connect(ctx.destination);an.connect(dest);
+  apply();
+  recorder=new MediaRecorder(dest.stream);
+  let parts=[];
+  recorder.ondataavailable=e=>parts.push(e.data);
+  recorder.onstop=()=>{$("play").src=URL.createObjectURL(new Blob(parts,{type:recorder.mimeType}));$("play").hidden=false;parts=[]};
+  $("go").textContent="Matikan mikrofon";$("rec").disabled=false;
+  const g=$("wave").getContext("2d"),d=new Uint8Array(an.fftSize),mine=ctx;
+  (function draw(){
+   if(ctx!==mine)return g.clearRect(0,0,400,70);
+   an.getByteTimeDomainData(d);g.clearRect(0,0,400,70);g.beginPath();
+   d.forEach((v,i)=>g.lineTo(i/d.length*400,v/255*70));
+   g.strokeStyle="#8a63ff";g.lineWidth=2;g.stroke();requestAnimationFrame(draw);
+  })();
+ }catch(e){
+  stop();
+  $("msg").textContent="Mikrofon gagal dinyalakan. Buka lewat alamat https di Chrome, lalu izinkan akses mikrofon. ("+e.name+")";
+ }
+ $("go").disabled=false;
+};
+$("rec").onclick=()=>{
+ if(recorder.state==="recording"){recorder.stop();$("rec").textContent="Mulai rekam"}
+ else{recorder.start();$("rec").textContent="Berhenti rekam"}
+};
+</script>
+</body>
+</html>
